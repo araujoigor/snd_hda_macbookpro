@@ -68,9 +68,17 @@ if [[ $dkms_action == 'install' ]]; then
     # and ignore DEST_MODULE_LOCATION
     # we DO want updates so that the original module is not overwritten
     # (although the original module should be copied to under /var/lib/dkms if needed for other distributions)
-    update_dir="/lib/modules/${UNAME}/updates/dkms"
-    echo -e "\ncontents of $update_dir"
-    ls -lA $update_dir
+    if [ -d "/lib/modules/${UNAME}/updates/dkms" ]; then
+        update_dir="/lib/modules/${UNAME}/updates/dkms"
+    elif [ -d "/lib/modules/${UNAME}/extra" ]; then
+        update_dir="/lib/modules/${UNAME}/extra"
+    else
+        update_dir=""
+    fi
+    if [ -n "$update_dir" ]; then
+        echo -e "\ncontents of $update_dir"
+        ls -lA "$update_dir"
+    fi
     exit
 
 elif [[ $dkms_action == 'remove' ]]; then
