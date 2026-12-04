@@ -798,7 +798,8 @@ static int cs_8409_playback_pcm_prepare(struct hda_pcm_stream *hinfo,
 
         mycodec_info(codec, "cs_8409_playback_pcm_prepare\n");
 
-        // try full outer function lock for the moment
+        // Wake codec before acquiring i2ccodeblock_lock to prevent runtime-PM deadlock
+        snd_hda_power_up_pm(codec);
         mutex_lock(&spec->i2ccodeblock_lock);
 
         mycodec_info(codec, "cs_8409_playback_pcm_prepare: NID=0x%x, stream=0x%x, format=0x%x\n",
@@ -827,6 +828,7 @@ static int cs_8409_playback_pcm_prepare(struct hda_pcm_stream *hinfo,
                         spec->gen.pcm_playback_hook(hinfo, codec, substream, HDA_GEN_PCM_ACT_PREPARE);
 
         mutex_unlock(&spec->i2ccodeblock_lock);
+        snd_hda_power_down_pm(codec);
 
         mycodec_info(codec, "cs_8409_playback_pcm_prepare end\n");
         return err;
@@ -934,6 +936,7 @@ cs8409_any_jack_tbl_get_from_nid(struct hda_codec *codec, hda_nid_t nid)
                 if (jack->nid == nid)
                         return jack;
         return NULL;
+#endif
 }
 
 // another copied routine as this is local to hda_jack.c
@@ -1711,36 +1714,68 @@ static int cs_8409_wait_for_resume(struct hda_codec *codec, int msleeptim, int t
         return 0;
 }
 
+static int cs_8409_boot_setup(struct hda_codec *codec);
+
 static int cs_8409_apple_resume(struct hda_codec *codec)
 {
-        myprintk("snd_hda_intel: cs_8409_apple_resume\n");
         struct cs8409_apple_spec *spec = codec->spec;
-        // check pm event option
-        if (codec->core.dev.power.power_state.event == PM_EVENT_ON)
-                { myprintk("snd_hda_intel: cs_8409_apple_resume pm event %d power is on\n", codec->core.dev.power.power_state.event); }
-        else if (codec->core.dev.power.power_state.event == PM_EVENT_RESUME)
-                { myprintk("snd_hda_intel: cs_8409_apple_resume pm event %d resume\n", codec->core.dev.power.power_state.event); }
-        else if (codec->core.dev.power.power_state.event == PM_EVENT_RESTORE)
-                { myprintk("snd_hda_intel: cs_8409_apple_resume pm event %d restore\n", codec->core.dev.power.power_state.event); }
-        else
-                { myprintk("snd_hda_intel: cs_8409_apple_resume pm event %d UNKNOWN!!\n", codec->core.dev.power.power_state.event); }
-        myprintk("snd_hda_intel: cs_8409_apple_resume codec_suspended %d\n", spec->codec_suspended);
-        // code copied from default resume ops
-        snd_hda_codec_init(codec);       
-	snd_hda_regmap_sync(codec);
+        int pm_event = codec->core.dev.power.power_state.event;
+        int err;
+
+        dev_info(hda_codec_dev(codec), "cs_8409_apple_resume pm event %d codec_suspended %d\n",
+                 pm_event, spec->codec_suspended);
+
+        if (pm_event == PM_EVENT_RESUME || pm_event == PM_EVENT_RESTORE) {
+                mutex_lock(&spec->i2ccodeblock_lock);
+
+                spec->jack_present = 0;
+                spec->headset_type = 0;
+                spec->have_mike = 0;
+                spec->have_buttons = 0;
+                spec->playing = 0;
+                spec->capturing = 0;
+                spec->headset_play_format_setup_needed = 1;
+                spec->headset_capture_format_setup_needed = 1;
+                spec->headset_presetup_done = 0;
+                spec->headset_phase = 0;
+                spec->headset_enable = 0;
+                spec->play_init = 0;
+                spec->capture_init = 0;
+                spec->play_init_count = 0;
+                spec->capture_init_count = 0;
+                if (spec->scodecs[CS8409_CODEC0]) {
+                        spec->scodecs[CS8409_CODEC0]->hp_jack_in = 0;
+                        spec->scodecs[CS8409_CODEC0]->mic_jack_in = 0;
+                        spec->scodecs[CS8409_CODEC0]->linein_jack_in = 0;
+                }
+
+                err = cs_8409_boot_setup(codec);
+                if (err < 0)
+                        dev_err(hda_codec_dev(codec), "cs_8409_apple_resume boot_setup failed: %d\n", err);
+                else
+                        spec->headset_phase = 2;
+
+                snd_hda_codec_init(codec);
+                snd_hda_regmap_sync(codec);
+
+                mutex_unlock(&spec->i2ccodeblock_lock);
+        } else {
+                snd_hda_codec_init(codec);
+                snd_hda_regmap_sync(codec);
+        }
+
         spec->codec_suspended = 0;
-        //spec->subcodec_suspended = 0;
-        myprintk("snd_hda_intel: end cs_8409_apple_resume\n");
+        dev_info(hda_codec_dev(codec), "cs_8409_apple_resume end (jack_present=%d)\n", spec->jack_present);
         return 0;
 }
 
 static int cs_8409_apple_suspend(struct hda_codec *codec)
 {
-        myprintk("snd_hda_intel: cs_8409_apple_suspend\n");
-        // no additional code for this so just dummy it
         struct cs8409_apple_spec *spec = codec->spec;
+
+        dev_info(hda_codec_dev(codec), "cs_8409_apple_suspend pm event %d\n",
+                 codec->core.dev.power.power_state.event);
         spec->codec_suspended = 1;
-        //spec->subcodec_suspended = 1;
         return 0;
 }
 
@@ -2904,28 +2939,8 @@ static void cs_8409_cs42l83_unsol_event_handler(struct hda_codec *codec, unsigne
 
         codec_info(codec, "cs_8409_cs42l83_unsol_event_handler UNSOL 0x%08x tag 0x%02x\n",unsol_res,tag);
 
-        // NOTA BENE - definitely do not run any i2c code before this - and maybe no hda verbs aswell
-        // it appears this runs in parallel with the resume function
-        // - but we need the resume function to have finished before continuing
-        // now try waiting for the codec_suspended variable to be 0
-        // Im hoping the msleep will allow the task to switch to the resume function
-        // - at the moment the resume function seems to be called some random time after this function starts
-        // (thats with apparently no power down done ie power_save_node is 0)
-        // if the read_gpio_status_check and cs_8409_wait_for_resume functions are not defined here (or commented)
+        snd_hda_power_up_pm(codec);
 
-        // the current behaviour seems to be that the resume function is called some random time after the
-        // the next few verbs
-        // first verb seems to be a read_gpio_status_check - either in cs_8409_external_device_unsolicited_response
-        // or in cs_8409_read_status_and_clear_interrupt - called from cs_8409_external_device_unsolicited_response
-        // (call stack is:
-        //                 cs_8409_cs42l83_unsolicited_response
-        //                 cs_8409_cs42l83_unsolicited_response_finalize
-        //                 cs_8409_external_device_unsolicited_response
-        //                 cs_8409_read_status_and_clear_interrupt)
-
-        // see if adding an hda verb call here gets the resume function called
-        // not according to the logs where 2 or 3 read_gpio_status_checks from the above call stack
-        // do not trigger the resume function
         retval = read_gpio_status_check(codec);
 
         // debug check power state
@@ -2933,25 +2948,11 @@ static void cs_8409_cs42l83_unsol_event_handler(struct hda_codec *codec, unsigne
         power_state = snd_hda_codec_read(codec, codec->core.afg, 0, AC_VERB_GET_POWER_STATE, 0);
         codec_info(codec, "cs_8409_cs42l83_unsol_event_handler afg power state %d\n", power_state);
 
-        // however for some reason this does wait for the resume function
-        // - unlike in cs_8409_headset_plugin_event
-        // where without a read_gpio_status_check before the cs_8409_wait_for_resume
-        // the cs_8409_wait_for_resume just exits efter hitting the loop count - in this case 20
-        cs_8409_wait_for_resume(codec, 2, 20);
-
-
-        //// read UNSOL enable data to see what current setup is
-        //ret_unsol_enable = snd_hda_codec_read(codec, codec->core.afg, 0, AC_VERB_GET_UNSOLICITED_RESPONSE, 0);
-        //mycodec_dbg(codec,"UNSOL event 0x01 at unsol is 0x%08x\n",ret_unsol_enable);
-        //ret_unsol_enable = snd_hda_codec_read(codec, 0x47, 0, AC_VERB_GET_UNSOLICITED_RESPONSE, 0);
-        //mycodec_dbg(codec,"UNSOL event 0x47 at unsol is 0x%08x\n",ret_unsol_enable);
-
-
-        // so far it appears Apple enables speakers and disables intmike and linein with no headphone
-        // intmike only enabled if perform capture
-        // dont have any linein enable examples
+        cs_8409_wait_for_resume(codec, 2, 250);
 
 	cs_8409_cs42l83_unsolicited_response(codec, unsol_res);
+
+        snd_hda_power_down_pm(codec);
 
 
         // we seem to get a weird UNSOL interrupt during initialization - we want to skip the following
